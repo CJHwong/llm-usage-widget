@@ -33,7 +33,6 @@ private enum DeskTheme {
   static let secondaryText = Color.white.opacity(0.72)
   static let tertiaryText = Color.white.opacity(0.56)
   static let divider = Color.white.opacity(0.10)
-  static let ringTrack = Color.white.opacity(0.22)
   static let textShadow = Color.black.opacity(0.35)
 }
 
@@ -87,16 +86,13 @@ private struct DeskPanelBackground: View {
   }
 }
 
-private struct DeskCardBackground: View {
-  let severity: DeskSeverity
-  let isExpanded: Bool
-
+// Neutral card shell for the universal provider cell. Severity colour stays on
+// the ring, the bar, and the status text, not on the card itself.
+private struct DeskCardSurface: View {
   var body: some View {
     ZStack {
       RoundedRectangle(cornerRadius: 14, style: .continuous)
         .fill(DeskTheme.cardFill)
-      RoundedRectangle(cornerRadius: 14, style: .continuous)
-        .fill(severity.tint.opacity(isExpanded ? severity.tintOpacity + 0.015 : severity.tintOpacity))
       LinearGradient(
         colors: [DeskTheme.cardTopGlow, .clear, DeskTheme.cardBottomShade],
         startPoint: .topLeading,
@@ -106,7 +102,6 @@ private struct DeskCardBackground: View {
         .stroke(DeskTheme.cardStroke, lineWidth: 0.6)
     }
     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-    .shadow(color: severity.tint.opacity(isExpanded ? 0.16 : 0.08), radius: isExpanded ? 14 : 8, y: 4)
   }
 }
 
@@ -138,29 +133,12 @@ private struct DeskLlamaBadge: View {
         )
       )
       Circle().stroke(Color.white.opacity(0.12), lineWidth: 0.7)
-      Text("🦙").font(.system(size: 14))
+      Text("🦙").font(.system(size: 16))
         .shadow(color: DeskTheme.textShadow.opacity(0.7), radius: 1, y: 1)
         .offset(y: -0.2)
     }
     .frame(width: 24, height: 24)
     .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
-  }
-}
-
-private struct DeskRing: View {
-  let pct: Double
-  let color: Color
-  let size: CGFloat = 36
-  let strokeWidth: CGFloat = 3
-  var body: some View {
-    ZStack {
-      Circle().stroke(DeskTheme.ringTrack, lineWidth: strokeWidth)
-      Circle().trim(from: 0, to: pct / 100).stroke(
-        color, style: StrokeStyle(lineWidth: strokeWidth, lineCap: .round)
-      ).rotationEffect(.degrees(-90)).animation(.easeOut(duration: 0.5), value: pct)
-      Text("\(Int(pct))%").font(.system(size: 11, weight: .bold)).foregroundColor(DeskTheme.primaryText)
-        .shadow(color: DeskTheme.textShadow, radius: 1, y: 1)
-    }.frame(width: size, height: size)
   }
 }
 
@@ -175,87 +153,103 @@ private struct DeskModelRow: View {
       }
       .frame(width: 60, height: 3).background(Color.white.opacity(0.12)).clipShape(
         RoundedRectangle(cornerRadius: 1.5))
-      Text(model.model).font(.system(size: 11)).foregroundColor(DeskTheme.secondaryText).lineLimit(1)
+      Text(model.model).font(.system(size: 12)).foregroundColor(DeskTheme.secondaryText).lineLimit(1)
       Spacer()
-      Text("\(model.requests)").font(.system(size: 11)).foregroundColor(DeskTheme.tertiaryText)
+      Text("\(model.requests)").font(.system(size: 12)).foregroundColor(DeskTheme.tertiaryText)
         .monospacedDigit()
     }
   }
 }
 
-private struct DeskCard: View {
-  let pct: Double
-  let resets: String
-  let models: [ModelUsage]
-  let isExpanded: Bool
-  private var severity: DeskSeverity { DeskSeverity.from(pct: pct) }
+// The universal provider cell for the panel. Same gauge language as the widget,
+// sized up for the desktop: a semicircle dial, the provider name with its
+// percentage, the time left, and an optional short-window bar. A meter with a
+// model breakdown expands in place.
+private struct DeskMeterCell: View {
+  let title: String
+  let url: String
+  let meters: ProviderMeters
+  var horizontalPadding: CGFloat = 18
+  @State private var expandedMeter: String?
+
+  private let cardAnimation = Animation.spring(response: 0.32, dampingFraction: 0.84)
 
   var body: some View {
-    VStack(spacing: 7) {
-      DeskRing(pct: pct, color: pct >= 80 ? .red : pct >= 50 ? .yellow : pct <= 10 ? .blue : .green)
-      Text(resets).font(.system(size: 9, weight: .medium)).foregroundColor(DeskTheme.tertiaryText)
-        .lineLimit(1)
-      if isExpanded {
+    VStack(spacing: 4) {
+      Button(action: { toggle(meters.primary) }) {
+        UsageGauge(percentage: meters.primary.pct, width: 84)
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+
+      HStack(spacing: 4) {
+        Button(action: { if let u = URL(string: url) { NSWorkspace.shared.open(u) } }) {
+          Text(title).font(.system(size: 13, weight: .semibold)).foregroundColor(
+            DeskTheme.primaryText)
+        }
+        .buttonStyle(.plain)
+        Text("\(Int(meters.primary.pct))%")
+          .font(.system(size: 13, weight: .semibold))
+          .foregroundColor(DeskTheme.primaryText)
+          .monospacedDigit()
+      }
+      .lineLimit(1)
+      .minimumScaleFactor(0.75)
+
+      if !meters.primary.remainingLabel.isEmpty {
+        Text(meters.primary.remainingLabel)
+          .font(.system(size: 11, weight: .medium))
+          .foregroundColor(DeskTheme.tertiaryText)
+          .lineLimit(1)
+          .minimumScaleFactor(0.8)
+      }
+
+      if let secondary = meters.secondary {
+        Button(action: { toggle(secondary) }) {
+          SecondaryQuotaBar(meter: secondary)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+      }
+
+      if let expandedMeter, let models = models(for: expandedMeter), !models.isEmpty {
         VStack(alignment: .leading, spacing: 2) {
-          ForEach(models.sorted(by: { $0.requests > $1.requests })) { m in DeskModelRow(model: m) }
-          DeskDivider().padding(.horizontal, -18)
-          Text("\(models.reduce(0) { $0 + $1.requests }) requests").font(.system(size: 9))
-            .foregroundColor(DeskTheme.tertiaryText).frame(maxWidth: .infinity, alignment: .trailing)
+          ForEach(models.sorted(by: { $0.requests > $1.requests })) { m in
+            DeskModelRow(model: m)
+          }
+          Capsule().fill(DeskTheme.divider).frame(height: 1)
+          Text("\(models.reduce(0) { $0 + $1.requests }) requests")
+            .font(.system(size: 10)).foregroundColor(DeskTheme.tertiaryText)
+            .frame(maxWidth: .infinity, alignment: .trailing)
         }
         .padding(.horizontal, 2)
         .transition(.opacity.combined(with: .move(edge: .top)))
       }
     }
-    .frame(maxWidth: .infinity).padding(.vertical, 13).padding(.horizontal, 8)
-    .background(DeskCardBackground(severity: severity, isExpanded: isExpanded))
-    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-  }
-}
-
-private struct DeskProviderSection: View {
-  let title: String
-  let url: String
-  let cards: [(pct: Double, resets: String, models: [ModelUsage])]
-  var horizontalPadding: CGFloat = 18
-  @State private var expandedIndex: Int? = nil
-
-  private let gap: CGFloat = 8
-  private let cardAnimation = Animation.spring(response: 0.32, dampingFraction: 0.84)
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 6) {
-      Button(action: { if let u = URL(string: url) { NSWorkspace.shared.open(u) } }) {
-        Text(title).font(.system(size: 10, weight: .medium)).foregroundColor(DeskTheme.secondaryText)
-      }.buttonStyle(.plain)
-      if let idx = expandedIndex, idx < cards.count {
-        DeskCard(pct: cards[idx].pct, resets: cards[idx].resets, models: cards[idx].models, isExpanded: true)
-          .frame(maxWidth: .infinity)
-          .transition(.asymmetric(insertion: .opacity.combined(with: .scale(scale: 0.97, anchor: .top)),
-                                  removal: .opacity.combined(with: .scale(scale: 0.98, anchor: .top))))
-          .onTapGesture { withAnimation(cardAnimation) { expandedIndex = nil } }
-      } else {
-        HStack(spacing: gap) {
-          ForEach(cards.indices, id: \.self) { i in
-            DeskCard(pct: cards[i].pct, resets: cards[i].resets, models: cards[i].models, isExpanded: false)
-              .frame(maxWidth: .infinity)
-              .onTapGesture {
-                guard !cards[i].models.isEmpty else { return }
-                withAnimation(cardAnimation) { expandedIndex = i }
-              }
-          }
-        }
-        .transition(.asymmetric(insertion: .opacity.combined(with: .scale(scale: 0.98)),
-                                removal: .opacity.combined(with: .scale(scale: 0.97))))
-      }
-    }
-    .animation(cardAnimation, value: expandedIndex)
+    .padding(8)
+    .frame(maxWidth: .infinity)
+    .background(DeskCardSurface())
     .padding(.horizontal, horizontalPadding)
+    .animation(cardAnimation, value: expandedMeter)
+  }
+
+  private func toggle(_ meter: UsageMeter) {
+    guard !meter.models.isEmpty else { return }
+    withAnimation(cardAnimation) {
+      expandedMeter = expandedMeter == meter.id ? nil : meter.id
+    }
+  }
+
+  private func models(for id: String) -> [ModelUsage]? {
+    if meters.primary.id == id { return meters.primary.models }
+    if meters.secondary?.id == id { return meters.secondary?.models }
+    return nil
   }
 }
 
 // Stands in for a provider section when it has no gauges to show: the selected
 // browser isn't signed in, or the scrape stopped landing. Same header-as-link
-// affordance as DeskProviderSection so it reads as the same kind of block, just
+// affordance as DeskMeterCell so it reads as the same kind of block, just
 // empty with a reason. Severity above `.low` marks it as a fault, matching the
 // widget's ProviderIndicator.
 private struct DeskStatusSection: View {
@@ -271,28 +265,30 @@ private struct DeskStatusSection: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 6) {
       Button(action: { if let u = URL(string: url) { NSWorkspace.shared.open(u) } }) {
-        Text(title).font(.system(size: 10, weight: .medium)).foregroundColor(DeskTheme.secondaryText)
+        Text(title).font(.system(size: 14, weight: .semibold)).foregroundColor(DeskTheme.secondaryText)
       }.buttonStyle(.plain)
       Button(action: { if let u = URL(string: url) { NSWorkspace.shared.open(u) } }) {
         VStack(alignment: isFault ? .leading : .center, spacing: 4) {
           HStack(spacing: 4) {
             if isFault {
-              Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10))
+              Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 12))
             }
-            Text(message).font(.system(size: 11, weight: .medium))
+            Text(message).font(.system(size: 13, weight: .medium))
           }
           .foregroundColor(isFault ? severity.tint : DeskTheme.tertiaryText)
           ForEach(detail, id: \.self) { line in
-            Text(line).font(.system(size: 10)).foregroundColor(DeskTheme.secondaryText)
+            Text(line).font(.system(size: 11)).foregroundColor(DeskTheme.secondaryText)
               .fixedSize(horizontal: false, vertical: true)
           }
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, isFault ? 12 : 18)
-        .padding(.horizontal, isFault ? 12 : 0)
-        .background(DeskCardBackground(severity: severity, isExpanded: false))
+        .frame(minHeight: 72)
+        .padding(.vertical, isFault ? 12 : 0)
       }.buttonStyle(.plain)
     }
+    .padding(8)
+    .frame(maxWidth: .infinity)
+    .background(DeskCardSurface())
     .padding(.horizontal, horizontalPadding)
   }
 }
@@ -310,37 +306,26 @@ struct DesktopPanel: View {
   private var providerShown: Bool { chatGPTStatus == .on || claudeStatus == .on }
   private var browserRowVisible: Bool { chatGPTStatus != .off || claudeStatus != .off }
 
-  // The paired browser row shows the 7-day meter only, half each.
-  private var chatGPTWeeklyCard: [(pct: Double, resets: String, models: [ModelUsage])] {
-    guard let c = model.usage?.chatgpt, let pct = c.weeklyPct else { return [] }
-    return [(pct, c.weeklyReset ?? "", [])]
-  }
-
-  private var claudeWeeklyCard: [(pct: Double, resets: String, models: [ModelUsage])] {
-    guard let c = model.usage?.claude else { return [] }
-    return [(c.weeklyPct, c.weeklyReset, [])]
-  }
-
   var body: some View {
     VStack(spacing: 0) {
       HStack {
         DeskLlamaBadge()
-        Text("Usage").font(.system(size: 13, weight: .semibold)).foregroundColor(DeskTheme.title)
+        Text("Usage").font(.system(size: 15, weight: .semibold)).foregroundColor(DeskTheme.title)
           .shadow(color: DeskTheme.textShadow, radius: 1, y: 1)
         Spacer()
         VStack(alignment: .trailing, spacing: 1) {
           if model.isRefreshing {
             HStack(spacing: 4) {
               ProgressView().scaleEffect(0.5).frame(height: 10).clipped()
-              Text("Refreshing...").font(.system(size: 9.5)).foregroundColor(DeskTheme.secondaryText)
+              Text("Refreshing...").font(.system(size: 11)).foregroundColor(DeskTheme.secondaryText)
                 .monospacedDigit()
             }.frame(height: 12)
           } else if let last = model.usage?.headerUpdatedText() {
-            Text("Updated \(last)").font(.system(size: 9.5)).foregroundColor(DeskTheme.secondaryText)
+            Text("Updated \(last)").font(.system(size: 11)).foregroundColor(DeskTheme.secondaryText)
               .monospacedDigit()
           }
           if let note = model.usage?.providerFailureNote() {
-            Text(note).font(.system(size: 8.5, weight: .medium)).foregroundColor(.orange)
+            Text(note).font(.system(size: 10, weight: .medium)).foregroundColor(.orange)
               .lineLimit(1).minimumScaleFactor(0.8)
           }
         }
@@ -354,32 +339,24 @@ struct DesktopPanel: View {
         Spacer()
       } else if model.usage == nil, let err = model.errorMessage, !providerShown {
         Spacer()
-        Text(err).font(.system(size: 12)).foregroundColor(DeskTheme.secondaryText)
+        Text(err).font(.system(size: 13)).foregroundColor(DeskTheme.secondaryText)
           .multilineTextAlignment(.center).padding(.horizontal)
         Spacer()
       } else {
         VStack(spacing: 12) {
-          if let o = model.usage?.ollama, ollamaStatus == .on {
-            DeskProviderSection(
-              title: "Ollama", url: ollamaURL,
-              cards: [
-                (o.sessionPct, o.sessionResetsIn, o.sessionModels),
-                (o.weeklyPct, o.weeklyResetsIn, o.weeklyModels),
-              ])
-          } else if ollamaStatus == .stale {
-            DeskStatusSection(
-              title: "Ollama", message: "Not updating",
-              detail: model.usage?.ollamaStaleDetail ?? [], severity: .elevated, url: ollamaURL)
-          } else {
-            DeskStatusSection(title: "Ollama", message: "Sign in to Ollama", url: ollamaURL)
-          }
           if browserRowVisible {
-            DeskDivider()
             HStack(alignment: .top, spacing: 8) {
+              ollamaCell(horizontalPadding: 0).frame(maxWidth: .infinity)
               chatGPTSlot.frame(maxWidth: .infinity)
-              claudeSlot.frame(maxWidth: .infinity)
             }
             .padding(.horizontal, 18)
+            HStack(alignment: .top, spacing: 8) {
+              claudeSlot.frame(maxWidth: .infinity)
+              Color.clear.frame(maxWidth: .infinity)
+            }
+            .padding(.horizontal, 18)
+          } else {
+            ollamaCell(horizontalPadding: 18)
           }
         }
       }
@@ -390,11 +367,32 @@ struct DesktopPanel: View {
     .onExitCommand { NSApp.terminate(nil) }
   }
 
+  @ViewBuilder private func ollamaCell(horizontalPadding: CGFloat) -> some View {
+    if let o = model.usage?.ollama, ollamaStatus == .on {
+      DeskMeterCell(
+        title: "Ollama", url: ollamaURL, meters: o.meters, horizontalPadding: horizontalPadding)
+    } else if ollamaStatus == .stale {
+      DeskStatusSection(
+        title: "Ollama", message: "Not updating",
+        detail: model.usage?.ollamaStaleDetail ?? [], severity: .elevated, url: ollamaURL,
+        horizontalPadding: horizontalPadding)
+    } else {
+      DeskStatusSection(
+        title: "Ollama", message: "Sign in to Ollama", url: ollamaURL,
+        horizontalPadding: horizontalPadding)
+    }
+  }
+
   @ViewBuilder private var chatGPTSlot: some View {
     switch chatGPTStatus {
     case .on:
-      DeskProviderSection(
-        title: "ChatGPT", url: chatGPTURL, cards: chatGPTWeeklyCard, horizontalPadding: 0)
+      if let meters = model.usage?.chatgpt?.meters {
+        DeskMeterCell(
+          title: "ChatGPT", url: chatGPTURL, meters: meters, horizontalPadding: 0)
+      } else {
+        DeskStatusSection(
+          title: "ChatGPT", message: "No usage meter", url: chatGPTURL, horizontalPadding: 0)
+      }
     case .off:
       DeskStatusSection(
         title: "ChatGPT", message: "ChatGPT off", url: chatGPTURL, horizontalPadding: 0)
@@ -418,8 +416,13 @@ struct DesktopPanel: View {
   @ViewBuilder private var claudeSlot: some View {
     switch claudeStatus {
     case .on:
-      DeskProviderSection(
-        title: "Claude", url: claudeURL, cards: claudeWeeklyCard, horizontalPadding: 0)
+      if let claude = model.usage?.claude {
+        DeskMeterCell(
+          title: "Claude", url: claudeURL, meters: claude.meters, horizontalPadding: 0)
+      } else {
+        DeskStatusSection(
+          title: "Claude", message: "No weekly meter", url: claudeURL, horizontalPadding: 0)
+      }
     case .off:
       DeskStatusSection(title: "Claude", message: "Claude off", url: claudeURL, horizontalPadding: 0)
     case .unavailable:

@@ -180,6 +180,16 @@ struct OllamaData: Codable {
     case sessionModels = "session_models"
     case weeklyModels = "weekly_models"
   }
+
+  // The long window is the primary gauge; the short 5-hour window is the strip.
+  var meters: ProviderMeters {
+    ProviderMeters(
+      primary: UsageMeter(
+        id: "7d", label: "7d", pct: weeklyPct, reset: weeklyResetsIn, models: weeklyModels),
+      secondary: UsageMeter(
+        id: "session", label: "5h", pct: sessionPct, reset: sessionResetsIn,
+        models: sessionModels))
+  }
 }
 
 struct ChatGPTData: Codable {
@@ -196,6 +206,25 @@ struct ChatGPTData: Codable {
     case weeklyPct = "weekly_pct"
     case weeklyReset = "weekly_reset"
   }
+
+  // Both windows are optional. The weekly meter is the ring because every
+  // provider has one; the 5-hour meter is the strip. If weekly is absent but a
+  // 5-hour window exists, it becomes the ring and carries its own label, so the
+  // cell never shows an empty gauge.
+  var meters: ProviderMeters? {
+    let weekly = weeklyPct.map {
+      UsageMeter(id: "7d", label: "7d", pct: $0, reset: weeklyReset ?? "")
+    }
+    let fiveHour = fiveHourPct.map {
+      UsageMeter(id: "5h", label: "5h", pct: $0, reset: fiveHourReset ?? "")
+    }
+    switch (weekly, fiveHour) {
+    case let (w?, f?): return ProviderMeters(primary: w, secondary: f)
+    case let (w?, nil): return ProviderMeters(primary: w, secondary: nil)
+    case let (nil, f?): return ProviderMeters(primary: f, secondary: nil)
+    case (nil, nil): return nil
+    }
+  }
 }
 
 struct ClaudeData: Codable {
@@ -207,6 +236,13 @@ struct ClaudeData: Codable {
     case weeklyPct = "weekly_pct"
     case weeklyReset = "weekly_reset"
   }
+
+  // Claude exposes one window, so it is always the ring and there is no strip.
+  var meters: ProviderMeters {
+    ProviderMeters(
+      primary: UsageMeter(id: "7d", label: "7d", pct: weeklyPct, reset: weeklyReset),
+      secondary: nil)
+  }
 }
 
 struct ModelUsage: Codable, Identifiable {
@@ -214,6 +250,78 @@ struct ModelUsage: Codable, Identifiable {
   let requests: Int
   let pct: Double
   var id: String { model }
+}
+
+// One usage window, independent of which provider reported it. `label` names
+// the window ("7d", "5h", "session") so a ring or strip can say what it shows
+// without the view knowing the provider.
+struct UsageMeter: Identifiable {
+  let id: String
+  let label: String
+  let pct: Double
+  let reset: String
+  var models: [ModelUsage] = []
+
+  // "Resets in 5 days." becomes "5 days" for the caption under a ring.
+  var shortReset: String {
+    var text = reset.trimmingCharacters(in: .whitespacesAndNewlines)
+    let prefix = "Resets in "
+    if text.hasPrefix(prefix) { text.removeFirst(prefix.count) }
+    if text.hasSuffix(".") { text.removeLast() }
+    return text
+  }
+
+  // Full reset sentence without the trailing period: "Resets in 5 days".
+  var resetLine: String {
+    var text = reset.trimmingCharacters(in: .whitespacesAndNewlines)
+    if text.hasSuffix(".") { text.removeLast() }
+    return text
+  }
+
+  // "2 hours" becomes "2h" for the compact meter header.
+  var compactReset: String {
+    let units = [
+      (" minutes", "m"), (" minute", "m"),
+      (" hours", "h"), (" hour", "h"),
+      (" days", "d"), (" day", "d"),
+    ]
+    for (unit, suffix) in units where shortReset.hasSuffix(unit) {
+      return String(shortReset.dropLast(unit.count)) + suffix
+    }
+    return shortReset
+  }
+
+  // The window name printed inside the ring.
+  var ringLabel: String {
+    switch label {
+    case "7d": return "7-day"
+    case "5h": return "5-hour"
+    default: return label
+    }
+  }
+
+  // "5 days left" for the widget's under-gauge line, where the primary gauge
+  // is always the 7-day window.
+  var remainingLabel: String {
+    shortReset.isEmpty ? "" : "\(shortReset) left"
+  }
+
+  // The window name printed on a strip header.
+  var meterLabel: String {
+    switch label {
+    case "session": return "Session"
+    case "7d": return "7-day"
+    case "5h": return "5-hour"
+    default: return label
+    }
+  }
+}
+
+// The shape every provider cell renders: the primary (long) window as a ring,
+// and the optional short window as a strip under it.
+struct ProviderMeters {
+  let primary: UsageMeter
+  let secondary: UsageMeter?
 }
 
 let kBrowserScrapeDone = Notification.Name("LLMUsageWidgetBrowserScrapeDone")

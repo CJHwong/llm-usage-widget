@@ -1,10 +1,5 @@
 import SwiftUI
 
-// Pure-SwiftUI, widget-safe view primitives shared by the widget extension.
-// No AppKit, no tap gestures, no GeometryReader: those don't compile or behave
-// inside a WidgetKit extension. The interactive expand/collapse from the old
-// floating window is dropped; the widget navigates via widgetURL instead.
-
 enum GlassTheme {
   // Command-bar palette: an opaque dark-slate field with a whisper of top
   // lift, not translucent glass. WidgetKit can't show the wallpaper through
@@ -15,49 +10,13 @@ enum GlassTheme {
   static let panelGlowBottom = Color.clear
   static let panelStroke = Color.white.opacity(0.08)
   static let panelInnerStroke = Color.white.opacity(0.03)
-  static let cardFill = Color.white.opacity(0.075)
-  static let cardTopGlow = Color.white.opacity(0.08)
-  static let cardBottomShade = Color.black.opacity(0.06)
-  static let cardStroke = Color.white.opacity(0.10)
   static let title = Color.white.opacity(0.96)
   static let primaryText = Color.white.opacity(0.92)
   static let secondaryText = Color.white.opacity(0.72)
   static let tertiaryText = Color.white.opacity(0.56)
   static let divider = Color.white.opacity(0.10)
-  static let ringTrack = Color.white.opacity(0.22)
+  static let ringTrack = Color.white.opacity(0.18)
   static let textShadow = Color.black.opacity(0.35)
-}
-
-enum CardSeverity {
-  case low
-  case normal
-  case elevated
-  case critical
-
-  var tint: Color {
-    switch self {
-    case .low: return .blue
-    case .normal: return .green
-    case .elevated: return .orange
-    case .critical: return .red
-    }
-  }
-
-  var tintOpacity: Double {
-    switch self {
-    case .low: return 0.05
-    case .normal: return 0.025
-    case .elevated: return 0.055
-    case .critical: return 0.075
-    }
-  }
-
-  static func from(pct: Double) -> CardSeverity {
-    if pct >= 80 { return .critical }
-    if pct >= 50 { return .elevated }
-    if pct <= 10 { return .low }
-    return .normal
-  }
 }
 
 struct GlassPanelBackground: View {
@@ -80,109 +39,292 @@ struct GlassPanelBackground: View {
   }
 }
 
-struct GlassCardBackground: View {
-  let severity: CardSeverity
+// Semicircle zone arc. The centre and radius come from UsageGauge so the arc,
+// ticks, labels and marker share one geometry.
+struct GaugeArc: Shape {
+  let start: Double
+  let end: Double
+  let center: CGPoint
+  let radius: CGFloat
 
-  var body: some View {
-    ZStack {
-      RoundedRectangle(cornerRadius: 14, style: .continuous)
-        .fill(GlassTheme.cardFill)
-      RoundedRectangle(cornerRadius: 14, style: .continuous)
-        .fill(severity.tint.opacity(severity.tintOpacity))
-      LinearGradient(
-        colors: [GlassTheme.cardTopGlow, .clear, GlassTheme.cardBottomShade],
-        startPoint: .topLeading,
-        endPoint: .bottomTrailing
-      )
-      RoundedRectangle(cornerRadius: 14, style: .continuous)
-        .stroke(GlassTheme.cardStroke, lineWidth: 0.6)
+  func path(in rect: CGRect) -> Path {
+    var path = Path()
+    path.addArc(
+      center: center, radius: radius,
+      startAngle: .degrees(start), endAngle: .degrees(end),
+      clockwise: false)
+    return path
+  }
+}
+
+// Short radial scale marks outside the arc.
+struct GaugeTicks: Shape {
+  let center: CGPoint
+  let radius: CGFloat
+  let values: [Double]
+  let length: CGFloat
+
+  func path(in rect: CGRect) -> Path {
+    var path = Path()
+    for value in values {
+      let angle = (180 + 180 * value / 100) * Double.pi / 180
+      let inner = CGPoint(
+        x: center.x + (radius + 2) * cos(angle),
+        y: center.y + (radius + 2) * sin(angle))
+      let outer = CGPoint(
+        x: center.x + (radius + 2 + length) * cos(angle),
+        y: center.y + (radius + 2 + length) * sin(angle))
+      path.move(to: inner)
+      path.addLine(to: outer)
     }
-    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    return path
   }
 }
 
-struct SectionDivider: View {
-  var body: some View {
-    Capsule(style: .continuous)
-      .fill(
-        LinearGradient(
-          colors: [.clear, GlassTheme.divider, .clear],
-          startPoint: .leading,
-          endPoint: .trailing
-        )
-      )
-      .frame(height: 1)
-      .padding(.vertical, 2)
+struct DialNeedle: Shape {
+  let percentage: Double
+  let center: CGPoint
+  let radius: CGFloat
+
+  func path(in rect: CGRect) -> Path {
+    let clamped = min(max(percentage, 0), 100)
+    let angle = (180 + 180 * clamped / 100) * Double.pi / 180
+    let tip = CGPoint(
+      x: center.x + radius * cos(angle),
+      y: center.y + radius * sin(angle))
+    var path = Path()
+    path.move(to: center)
+    path.addLine(to: tip)
+    return path
   }
 }
 
-struct LlamaBadge: View {
+// Severity colour for the secondary meter. Blue below 75, amber 75 to 89, red
+// 90 and up.
+func usageRingColor(for pct: Double) -> Color {
+  if pct >= 90 { return Color(red: 1, green: 0.32, blue: 0.36) }
+  if pct >= 75 { return Color(red: 0.96, green: 0.76, blue: 0.31) }
+  return Color(red: 0.35, green: 0.62, blue: 0.98)
+}
+
+private let amberZone = Color(red: 0.96, green: 0.76, blue: 0.31)
+private let redZone = Color(red: 1, green: 0.32, blue: 0.36)
+
+enum GaugeState {
+  case normal
+  case stale
+  case unavailable
+}
+
+// Semicircle with a fixed severity track, numeric scale marks, and a marker
+// dot at the value. The percentage is not printed; the marks are the readout,
+// which saves the line the number used to take.
+struct UsageGauge: View {
+  let percentage: Double
+  var width: CGFloat = 72
+  var lineWidth: CGFloat = 5
+  var state: GaugeState = .normal
+
+  private var radius: CGFloat { width / 2 - lineWidth / 2 }
+  private var frameWidth: CGFloat { width + 12 }
+  private var frameHeight: CGFloat { width / 2 + 24 }
+  private var center: CGPoint { CGPoint(x: frameWidth / 2, y: frameHeight - 14) }
+  private var clamped: Double { min(max(percentage, 0), 100) }
+
   var body: some View {
     ZStack {
-      Circle()
-        .fill(Color.white.opacity(0.075))
-      Circle()
-        .fill(
-          LinearGradient(
-            colors: [Color.white.opacity(0.12), .clear, Color.black.opacity(0.06)],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing
-          )
-        )
-      Circle()
-        .stroke(Color.white.opacity(0.12), lineWidth: 0.7)
-      Text("🦙")
-        .font(.system(size: 14))
-        .shadow(color: GlassTheme.textShadow.opacity(0.7), radius: 1, y: 1)
-        .offset(y: -0.2)
+      zones.opacity(state == .stale ? 0.45 : 1)
+      GaugeTicks(center: center, radius: radius, values: minorValues, length: 2)
+        .stroke(GlassTheme.tertiaryText, lineWidth: 0.8)
+        .opacity(state == .stale ? 0.45 : 1)
+      GaugeTicks(center: center, radius: radius, values: majorValues, length: 4)
+        .stroke(GlassTheme.secondaryText, lineWidth: 1.2)
+        .opacity(state == .stale ? 0.45 : 1)
+      labels
+      if state == .unavailable {
+        Text("—")
+          .font(.system(size: width * 0.28, weight: .semibold))
+          .foregroundColor(GlassTheme.primaryText)
+          .position(x: center.x, y: center.y - radius / 2)
+      } else {
+        DialNeedle(percentage: percentage, center: center, radius: radius)
+          .stroke(
+            GlassTheme.primaryText,
+            style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
+          .opacity(state == .stale ? 0.45 : 1)
+        Circle()
+          .fill(GlassTheme.primaryText)
+          .frame(width: 4.5, height: 4.5)
+          .position(center)
+          .opacity(state == .stale ? 0.45 : 1)
+      }
     }
-    .frame(width: 24, height: 24)
-  }
-}
-
-struct RingView: View {
-  let pct: Double
-  let color: Color
-  let size: CGFloat
-  let strokeWidth: CGFloat
-
-  init(pct: Double, color: Color, size: CGFloat = 66, strokeWidth: CGFloat = 5) {
-    self.pct = pct
-    self.color = color
-    self.size = size
-    self.strokeWidth = strokeWidth
+    .overlay(alignment: .topTrailing) {
+      if state == .stale {
+        Circle().fill(Color.orange).frame(width: 6, height: 6)
+      }
+    }
+    .frame(width: frameWidth, height: frameHeight)
+    .accessibilityLabel("Usage")
+    .accessibilityValue(
+      state == .unavailable ? "Unavailable" : "\(Int(clamped.rounded())) percent")
   }
 
-  var body: some View {
+  private var zones: some View {
     ZStack {
-      Circle().stroke(GlassTheme.ringTrack, lineWidth: strokeWidth)
-      Circle().trim(from: 0, to: pct / 100).stroke(
-        color, style: StrokeStyle(lineWidth: strokeWidth, lineCap: .round)
-      ).rotationEffect(.degrees(-90))
-      Text("\(Int(pct))%").font(.system(size: size * 0.28, weight: .bold)).foregroundColor(GlassTheme.primaryText)
-        .shadow(color: GlassTheme.textShadow, radius: 1, y: 1)
-    }.frame(width: size, height: size)
+      GaugeArc(start: 180, end: 315, center: center, radius: radius)
+        .stroke(
+          GlassTheme.ringTrack,
+          style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
+      GaugeArc(start: 315, end: 342, center: center, radius: radius)
+        .stroke(amberZone, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
+      GaugeArc(start: 342, end: 360, center: center, radius: radius)
+        .stroke(redZone, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
+    }
+  }
+
+  private var majorValues: [Double] { [0, 25, 50, 75, 100] }
+  // Every 10 percent, skipping the numbered marks. Every 5 percent read as a
+  // picket fence at this size.
+  private var minorValues: [Double] { [10, 20, 30, 40, 60, 70, 80, 90] }
+
+  private var labels: some View {
+    ForEach(labelPoints, id: \.value) { item in
+      Text("\(item.value)")
+        .font(.system(size: 7, weight: .medium))
+        .foregroundColor(GlassTheme.secondaryText)
+        .position(item.point)
+    }
+  }
+
+  private struct ScaleMark {
+    let value: Int
+    let point: CGPoint
+  }
+
+  private var labelPoints: [ScaleMark] {
+    let r = radius + 8
+    let bottom = center.y + 10
+    return [
+      ScaleMark(value: 0, point: CGPoint(x: center.x - radius + 2, y: bottom)),
+      ScaleMark(
+        value: 25, point: CGPoint(x: center.x - r * 0.707, y: center.y - r * 0.707)),
+      ScaleMark(value: 50, point: CGPoint(x: center.x, y: center.y - r)),
+      ScaleMark(
+        value: 75, point: CGPoint(x: center.x + r * 0.707, y: center.y - r * 0.707)),
+      ScaleMark(value: 100, point: CGPoint(x: center.x + radius - 2, y: bottom)),
+    ]
   }
 }
 
-// Static (non-interactive) card: a ring with its reset label. ringSize lets
-// the medium widget use a smaller gauge than the large one.
-struct UsageCard: View {
-  let pct: Double
-  let resets: String
-  var ringSize: CGFloat = 66
-  private var severity: CardSeverity { CardSeverity.from(pct: pct) }
-  private var ringColor: Color {
-    pct >= 80 ? .red : pct >= 50 ? .yellow : pct <= 10 ? .blue : .green
+// Secondary quota: a compact label, percent, and 3pt bar. Only the critical
+// percent takes a colour; the bar always carries the severity colour.
+struct SecondaryQuotaBar: View {
+  let meter: UsageMeter
+
+  private let barWidth: CGFloat = 90
+  private var header: String {
+    meter.compactReset.isEmpty ? meter.meterLabel : "\(meter.meterLabel) (\(meter.compactReset))"
+  }
+  private var fillWidth: CGFloat {
+    let clamped = min(max(meter.pct, 0), 100)
+    return clamped > 0 ? max(barWidth * clamped / 100, 2) : 0
+  }
+  private var percentColor: Color {
+    meter.pct >= 90 ? usageRingColor(for: meter.pct) : GlassTheme.primaryText
   }
 
   var body: some View {
-    VStack(spacing: 6) {
-      RingView(pct: pct, color: ringColor, size: ringSize)
-      Text(resets).font(.system(size: 11, weight: .medium)).foregroundColor(GlassTheme.tertiaryText)
+    VStack(spacing: 2) {
+      HStack(spacing: 3) {
+        Text(header)
+          .font(.system(size: 10.5, weight: .medium))
+          .foregroundColor(GlassTheme.secondaryText)
+          .lineLimit(1)
+          .minimumScaleFactor(0.8)
+        Spacer(minLength: 1)
+        Text("\(Int(meter.pct))%")
+          .font(.system(size: 10.5, weight: .semibold))
+          .foregroundColor(percentColor)
+          .monospacedDigit()
+      }
+      .frame(width: barWidth)
+      ZStack(alignment: .leading) {
+        Capsule().fill(GlassTheme.ringTrack).frame(width: barWidth, height: 3)
+        Capsule().fill(usageRingColor(for: meter.pct)).frame(width: fillWidth, height: 3)
+      }
+    }
+  }
+}
+
+// One provider column in the multi-provider widget: gauge, provider name,
+// reset, then the optional secondary quota.
+struct CompactProviderCell: View {
+  let title: String
+  let meters: ProviderMeters?
+  var message: String = ""
+  var stale: Bool = false
+
+  var body: some View {
+    VStack(spacing: 2) {
+      if let meters {
+        UsageGauge(percentage: meters.primary.pct, state: stale ? .stale : .normal)
+        HStack(spacing: 4) {
+          Text(title)
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundColor(GlassTheme.primaryText)
+          Text("\(Int(meters.primary.pct))%")
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundColor(GlassTheme.primaryText)
+            .monospacedDigit()
+        }
         .lineLimit(1)
+        .minimumScaleFactor(0.75)
+        Text(meters.primary.remainingLabel)
+          .font(.system(size: 10, weight: .medium))
+          .foregroundColor(GlassTheme.secondaryText)
+          .lineLimit(1)
+          .minimumScaleFactor(0.8)
+        if let secondary = meters.secondary {
+          SecondaryQuotaBar(meter: secondary)
+        }
+      } else {
+        UsageGauge(percentage: 0, state: .unavailable)
+        Text(title).font(.system(size: 12, weight: .semibold)).foregroundColor(
+          GlassTheme.primaryText)
+        Text(message)
+          .font(.system(size: 9.5))
+          .foregroundColor(GlassTheme.secondaryText)
+          .lineLimit(2)
+          .multilineTextAlignment(.center)
+        Spacer(minLength: 0)
+      }
     }
-    .frame(maxWidth: .infinity).padding(.vertical, 8).padding(.horizontal, 8)
-    .background(GlassCardBackground(severity: severity))
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+  }
+}
+
+// One window in the single-provider widget: gauge on the left, the window name
+// and remaining time on the right.
+struct SingleGaugeModule: View {
+  let window: String
+  let meter: UsageMeter
+  var stale: Bool = false
+
+  var body: some View {
+    HStack(spacing: 6) {
+      UsageGauge(percentage: meter.pct, state: stale ? .stale : .normal)
+      VStack(alignment: .leading, spacing: 3) {
+        Text(window).font(.system(size: 13, weight: .semibold)).foregroundColor(
+          GlassTheme.primaryText)
+        Text(meter.remainingLabel)
+          .font(.system(size: 10, weight: .medium))
+          .foregroundColor(GlassTheme.secondaryText)
+          .lineLimit(1)
+          .minimumScaleFactor(0.8)
+      }
+      Spacer(minLength: 0)
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
   }
 }

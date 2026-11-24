@@ -1,15 +1,14 @@
 import WidgetKit
 import SwiftUI
 
-// Two widgets, no runtime toggle: the family you add in Notification Center
-// decides what's shown. "Ollama" is medium (Ollama only); "Ollama + ChatGPT +
-// Claude" is large. The host scrapes the browser providers only while their
-// menu-bar switches are on, and one Playwright pass serves both.
+// Two medium widgets, no runtime toggle: the widget you add in Notification
+// Center decides what is shown. "Ollama" is the single-provider mode, one gauge
+// per window. "Ollama + ChatGPT + Claude" is the three-provider row, one
+// primary gauge per provider plus a compact meter for the short window.
 //
 // Both render cached usage from the shared App Group container; the host pushes
 // updates via WidgetCenter.reloadAllTimelines. The 300s timeline policy is only
-// a fallback for when the host hasn't pushed recently. Widgets can't hold
-// tap-to-expand state, so tapping opens ollama.com/settings via widgetURL.
+// a fallback for when the host hasn't pushed recently.
 
 struct UsageEntry: TimelineEntry {
   let date: Date
@@ -46,12 +45,13 @@ struct OllamaGaugeBundle: WidgetBundle {
 struct OllamaWidget: Widget {
   var body: some WidgetConfiguration {
     StaticConfiguration(kind: WidgetKinds.ollama, provider: UsageProvider()) { entry in
-      PanelView(entry: entry, showChatGPT: false, ringSize: 54)
+      PanelView(entry: entry, showChatGPT: false)
         .containerBackground(for: .widget) { GlassPanelBackground() }
         .widgetURL(URL(string: "https://ollama.com/settings"))
     }
+    .contentMarginsDisabled()
     .configurationDisplayName("Ollama")
-    .description("Ollama usage at a glance.")
+    .description("Ollama session and 7-day usage.")
     .supportedFamilies([.systemMedium])
   }
 }
@@ -59,195 +59,133 @@ struct OllamaWidget: Widget {
 struct OllamaChatGPTWidget: Widget {
   var body: some WidgetConfiguration {
     StaticConfiguration(kind: WidgetKinds.ollamaChatGPT, provider: UsageProvider()) { entry in
-      PanelView(entry: entry, showChatGPT: true, ringSize: 66)
+      PanelView(entry: entry, showChatGPT: true)
         .containerBackground(for: .widget) { GlassPanelBackground() }
         .widgetURL(URL(string: "https://ollama.com/settings"))
     }
+    .contentMarginsDisabled()
     .configurationDisplayName("Ollama + ChatGPT + Claude")
-    .description("Ollama, ChatGPT Codex, and Claude weekly usage at a glance.")
-    .supportedFamilies([.systemLarge])
+    .description("All three providers in one row.")
+    .supportedFamilies([.systemMedium])
   }
 }
 
 struct PanelView: View {
   let entry: UsageEntry
   let showChatGPT: Bool
-  let ringSize: CGFloat
+
   private var o: OllamaData? { entry.usage?.ollama }
   private var c: ChatGPTData? { entry.usage?.chatgpt }
   private var cl: ClaudeData? { entry.usage?.claude }
 
-  // No manual edge padding: WidgetKit already insets content by its default
-  // 16pt content margin. The dark panel (containerBackground) fills edge to
-  // edge; only the inter-element spacing lives here.
   var body: some View {
-    VStack(spacing: 10) {
-      HStack {
-        LlamaBadge()
-        Text("Usage").font(.system(size: 13, weight: .semibold)).foregroundColor(GlassTheme.title)
-          .shadow(color: GlassTheme.textShadow, radius: 1, y: 1)
-        Spacer()
-        VStack(alignment: .trailing, spacing: 1) {
-          if let last = entry.usage?.headerUpdatedText(includeBrowserProviders: showChatGPT) {
-            Text("Updated \(last)").font(.system(size: 9.5)).foregroundColor(GlassTheme.secondaryText)
-              .monospacedDigit().lineLimit(1)
-          }
-          if let note = entry.usage?.providerFailureNote(includeBrowserProviders: showChatGPT) {
-            Text(note).font(.system(size: 8.5, weight: .medium)).foregroundColor(.orange)
-              .lineLimit(1).minimumScaleFactor(0.8)
-          }
-        }
-      }
-
-      if let usage = entry.usage {
-        switch usage.ollamaDisplayStatus {
-        case .on:
-          if let o {
-            // Ollama-only widget drops the redundant "Ollama" header (the widget
-            // is named Ollama); the combined widget keeps it to pair "ChatGPT".
-            ProviderColumn(title: "Ollama", cards: [
-              (o.sessionPct, o.sessionResetsIn),
-              (o.weeklyPct, o.weeklyResetsIn),
-            ], ringSize: ringSize, showTitle: showChatGPT)
-          }
-        case .unavailable:
-          ProviderIndicator(
-            title: "Ollama", message: "Sign in to Ollama", ringSize: ringSize, showTitle: showChatGPT)
-        case .stale:
-          ProviderIndicator(
-            title: "Ollama", message: "Not updating", detail: usage.ollamaStaleDetail,
-            severity: .elevated, ringSize: ringSize, showTitle: showChatGPT)
-        }
-      }
-      if showChatGPT {
-        SectionDivider()
-        // The two browser providers share one row, half each, and show only the
-        // 7-day meter.
-        HStack(alignment: .top, spacing: 10) {
-          chatGPTSlot.frame(maxWidth: .infinity)
-          claudeSlot.frame(maxWidth: .infinity)
-        }
-      }
+    VStack(spacing: 4) {
+      header
       if entry.usage == nil {
-        Text("No data yet").font(.system(size: 12)).foregroundColor(GlassTheme.secondaryText)
+        Text("No data yet")
+          .font(.system(size: 12))
+          .foregroundColor(GlassTheme.secondaryText)
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+      } else if showChatGPT {
+        compactRow
+      } else {
+        singleRow
       }
     }
+    .padding(.horizontal, 16)
+    .padding(.top, 8)
+    .padding(.bottom, 12)
   }
 
-  @ViewBuilder private var chatGPTSlot: some View {
-    switch entry.usage?.chatGPTDisplayStatus ?? .off {
-    case .on:
-      if let pct = c?.weeklyPct {
-        ProviderColumn(
-          title: "ChatGPT", cards: [(pct, c?.weeklyReset ?? "")], ringSize: ringSize)
-      } else {
-        ProviderIndicator(title: "ChatGPT", message: "No weekly meter", ringSize: ringSize)
+  private var header: some View {
+    HStack {
+      Spacer()
+      if let last = entry.usage?.headerUpdatedText(includeBrowserProviders: showChatGPT) {
+        Text("Updated \(last)")
+          .font(.system(size: 8.5))
+          .foregroundColor(GlassTheme.secondaryText)
+          .monospacedDigit()
+          .lineLimit(1)
       }
-    case .off:
-      ProviderIndicator(title: "ChatGPT", message: "ChatGPT off", ringSize: ringSize)
-    case .unavailable:
-      // A scrape issue explains why; only a clean not-signed-in (issue nil) is
-      // a sign-in prompt.
-      if let issue = entry.usage?.chatgptIssue {
-        ProviderIndicator(
-          title: "ChatGPT", message: "Not updating", detail: [issue], severity: .elevated,
-          ringSize: ringSize)
+    }
+    .padding(.bottom, 3)
+  }
+
+  private var compactRow: some View {
+    HStack(alignment: .top, spacing: 8) {
+      ollamaCell
+      browserCell(
+        title: "ChatGPT", status: entry.usage?.chatGPTDisplayStatus ?? .off,
+        meters: c?.meters, issue: entry.usage?.chatgptIssue)
+      browserCell(
+        title: "Claude", status: entry.usage?.claudeDisplayStatus ?? .off,
+        meters: cl?.meters, issue: entry.usage?.claudeIssue)
+    }
+    .frame(maxHeight: .infinity)
+  }
+
+  @ViewBuilder private var ollamaCell: some View {
+    switch entry.usage?.ollamaDisplayStatus ?? .unavailable {
+    case .on:
+      if let o {
+        CompactProviderCell(title: "Ollama", meters: o.meters)
       } else {
-        ProviderIndicator(title: "ChatGPT", message: "Sign in to ChatGPT", ringSize: ringSize)
+        CompactProviderCell(title: "Ollama", meters: nil, message: "No data")
       }
     case .stale:
-      ProviderIndicator(
-        title: "ChatGPT", message: "Not updating",
-        detail: entry.usage?.chatgptStaleDetail ?? [], severity: .elevated, ringSize: ringSize)
+      if let o {
+        CompactProviderCell(title: "Ollama", meters: o.meters, stale: true)
+      } else {
+        CompactProviderCell(title: "Ollama", meters: nil, message: "Not updating")
+      }
+    case .unavailable:
+      CompactProviderCell(title: "Ollama", meters: nil, message: "Sign in")
     }
   }
 
-  @ViewBuilder private var claudeSlot: some View {
-    switch entry.usage?.claudeDisplayStatus ?? .off {
+  @ViewBuilder private func browserCell(
+    title: String, status: ProviderStatus, meters: ProviderMeters?, issue: String?
+  ) -> some View {
+    switch status {
     case .on:
-      if let pct = cl?.weeklyPct {
-        ProviderColumn(
-          title: "Claude", cards: [(pct, cl?.weeklyReset ?? "")], ringSize: ringSize)
+      if let meters {
+        CompactProviderCell(title: title, meters: meters)
       } else {
-        ProviderIndicator(title: "Claude", message: "No weekly meter", ringSize: ringSize)
-      }
-    case .off:
-      ProviderIndicator(title: "Claude", message: "Claude off", ringSize: ringSize)
-    case .unavailable:
-      if let issue = entry.usage?.claudeIssue {
-        ProviderIndicator(
-          title: "Claude", message: "Not updating", detail: [issue], severity: .elevated,
-          ringSize: ringSize)
-      } else {
-        ProviderIndicator(title: "Claude", message: "Sign in to Claude", ringSize: ringSize)
+        CompactProviderCell(title: title, meters: nil, message: "No data")
       }
     case .stale:
-      ProviderIndicator(
-        title: "Claude", message: "Not updating",
-        detail: entry.usage?.claudeStaleDetail ?? [], severity: .elevated, ringSize: ringSize)
+      if let meters {
+        CompactProviderCell(title: title, meters: meters, stale: true)
+      } else {
+        CompactProviderCell(title: title, meters: nil, message: "Not updating")
+      }
+    case .off:
+      CompactProviderCell(title: title, meters: nil, message: "Off")
+    case .unavailable:
+      CompactProviderCell(
+        title: title, meters: nil,
+        message: issue == nil ? "Sign in" : "Not updating")
     }
   }
-}
 
-private struct ProviderColumn: View {
-  let title: String
-  let cards: [(pct: Double, resets: String)]
-  var ringSize: CGFloat = 66
-  var showTitle: Bool = true
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      if showTitle {
-        Text(title).font(.system(size: 12, weight: .semibold)).foregroundColor(GlassTheme.secondaryText)
-      }
-      HStack(spacing: 8) {
-        ForEach(cards.indices, id: \.self) { i in
-          UsageCard(pct: cards[i].pct, resets: cards[i].resets, ringSize: ringSize)
+  @ViewBuilder private var singleRow: some View {
+    if let o, entry.usage?.ollamaDisplayStatus != .unavailable {
+      HStack(alignment: .center, spacing: 16) {
+        if let session = o.meters.secondary {
+          SingleGaugeModule(
+            window: "5-hour", meter: session,
+            stale: entry.usage?.ollamaDisplayStatus == .stale)
         }
+        SingleGaugeModule(
+          window: "7-day", meter: o.meters.primary,
+          stale: entry.usage?.ollamaDisplayStatus == .stale)
       }
-      .frame(maxWidth: .infinity)
-    }
-    .frame(maxWidth: .infinity)
-  }
-}
-
-// Stands in for a provider slot when it can't show gauges: off, not signed in,
-// or no longer updating. A fixed-size widget can't reflow away the section, so
-// it says why it's empty. Heights roughly match a gauge row so toggling doesn't
-// jump the layout. Anything above `.low` severity reads as a fault and gets the
-// warning glyph and tint; plain states stay quiet and centered.
-private struct ProviderIndicator: View {
-  let title: String
-  let message: String
-  var detail: [String] = []
-  var severity: CardSeverity = .low
-  let ringSize: CGFloat
-  var showTitle: Bool = true
-
-  private var isFault: Bool { severity != .low }
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      if showTitle {
-        Text(title).font(.system(size: 12, weight: .semibold)).foregroundColor(GlassTheme.secondaryText)
-      }
-      VStack(alignment: isFault ? .leading : .center, spacing: 5) {
-        HStack(spacing: 5) {
-          if isFault {
-            Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11))
-          }
-          Text(message).font(.system(size: 13, weight: .medium))
-        }
-        .foregroundColor(isFault ? severity.tint : GlassTheme.tertiaryText)
-        ForEach(detail, id: \.self) { line in
-          Text(line).font(.system(size: 11)).foregroundColor(GlassTheme.secondaryText)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-      }
-      .padding(isFault ? 12 : 0)
-      .frame(maxWidth: .infinity)
-      .frame(minHeight: ringSize + 36)
-      .background(GlassCardBackground(severity: severity))
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+    } else {
+      Text("Sign in to Ollama")
+        .font(.system(size: 12))
+        .foregroundColor(GlassTheme.secondaryText)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
   }
 }

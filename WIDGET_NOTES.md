@@ -55,14 +55,44 @@ Two-process design, matching the proven `context-bar` / `CodexBar` pattern:
 
 ### Two widgets
 
-The widget surface is a `WidgetBundle` with two widgets:
+The widget surface is a `WidgetBundle` with two medium widgets:
 
-- **"Ollama"** - `.systemMedium`, Ollama only.
-- **"Ollama + ChatGPT + Claude"** - `.systemLarge`, Ollama plus a paired
-  ChatGPT/Claude row, half each, weekly meter only.
+- **"Ollama"** - single-provider mode, one gauge per window (5-hour and 7-day).
+- **"Ollama + ChatGPT + Claude"** - one row, one primary gauge per provider,
+  plus a compact meter for the short window.
 
-The family added in Notification Center decides both what's shown and its size,
-so the frame always matches the content (a widget can't resize its own height).
+Both use the same semicircle gauge and the same dark container. The widget you
+add in Notification Center decides what is shown.
+
+### Gauge and cell
+
+The gauge is a 180-degree semicircle: neutral track to 75, amber 75 to 90, red
+90 to 100, numeric scale marks at 0, 25, 50, 75 and 100, shorter unnumbered
+ticks every 10 percent between them, and a 1.6pt white speedometer needle with
+a 4.5pt pivot dot at the current value. The exact percentage is not printed;
+the needle and marks are the readout. The provider name, reset, and the
+optional short-window bar sit below. There is no light face.
+
+The multi-provider widget shows one column per provider in a single row. The
+single-provider widget puts the gauge and number on the left and the window name
+and remaining time on the right. Both use the same gauge.
+
+Colour is severity only: the track zones and the short-window bar. The marker is
+white. The shared container is the only surface: there are no inner cards.
+
+`UsageMeter` and `ProviderMeters` in `Models.swift` carry the data shape. The
+views never name a provider when they choose the layout, so a window that
+appears or disappears needs no view change. If the weekly window is missing but
+a short window exists, the short window becomes the primary dial.
+
+The short window is a compact label, percent, and 3pt bar under the reset. It
+appears only when the provider has a second window. Ollama's short window is
+the 5-hour window, the same as ChatGPT's. A stale provider dims the gauge and
+needle and shows an amber dot. An unavailable provider shows a dash in the
+curve, not 0%.
+
+The desktop panel reuses the same gauge and short-window bar inside its
+translucent cards, and keeps its per-model breakdown.
 
 ### Provider controls
 
@@ -78,9 +108,8 @@ those statuses:
 
 - desktop panel: the paired row shows both halves; a provider that is off shows
   a quiet "off" state in its half;
-- large widget: `on` -> a gauge, `off` -> "<provider> off", `unavailable` ->
-  "Sign in to <provider>", `stale` -> "Not updating" with the last read time
-  and the reason;
+- widget: `on` -> a gauge, `off` -> "Off", `unavailable` -> "Sign in",
+  `stale` -> the last gauge dimmed with an amber dot;
 - `stale` = we hold numbers but the last successful read is older than 15
   minutes, whether or not a failure was recorded. A dead scrape loop can no
   longer look live.
@@ -88,9 +117,9 @@ those statuses:
 The header prints the newest successful read (`headerUpdatedText`, derived from
 the three provider timestamps, not the cycle stamp). When a fetch fails, a
 second line names the source (`providerFailureNote`, e.g. "Claude not
-updating") while the last good number stays on screen. The card still carries
-the reason in its stale detail. Both the widget and the panel render this from
-the shared `UsageData`, so a frozen value can never look current.
+updating") while the last good number stays on screen. Both the widget and the
+panel render this from the shared `UsageData`, so a frozen value can never look
+current.
 
 ### Child-process deadline
 
@@ -129,12 +158,12 @@ Swift 6 strict-concurrency fixes that were needed:
 - Task: `Task { ... self.scraper ... }` captured self. Capture a local
   `let scraper = self.scraper` before the Task.
 
-Widget UI: shared SwiftUI primitives (`RingView`, `UsageCard`, `ProviderColumn`)
-drive both families; the ring size is passed per family (66pt large, 54pt
-medium). Widgets cannot hold tap-to-expand state, so the old expandable model
-breakdown was dropped; tapping opens `ollama.com/settings` via `widgetURL`.
-Timeline policy `.after(now + 300)` is a fallback refresh; the host push is the
-primary driver, so the 40-70/day widget budget is never stressed.
+Widget UI: `UsageGauge` (270-degree arc), `CompactProviderCell`, and
+`SingleGaugeModule` in `WidgetViews.swift` drive both widgets. Widgets cannot
+hold tap-to-expand state, so the model breakdown lives only in the desktop
+panel; tapping a widget opens `ollama.com/settings` via `widgetURL`. Timeline
+policy `.after(now + 300)` is a fallback refresh; the host push is the primary
+driver, so the 40-70/day widget budget is never stressed.
 
 ## Caveats (read before iterating)
 
