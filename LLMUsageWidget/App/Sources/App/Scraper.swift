@@ -301,48 +301,31 @@ final class Scraper: @unchecked Sendable {
     }
     """
 
-  // A missing response does not prove a block. Keep the response status and
-  // parse errors separate so the widget can report the observed failure.
+  // Request the usage endpoint directly instead of loading the claude.ai app.
+  // The app fires about 30 API calls on load, and after the first few
+  // Cloudflare answers every call, usage included, with a 403 challenge.
+  // A single request passes. claude.ai sets lastActiveOrg at sign-in.
   private static let claudeCaptureScript = """
     async (page) => {
-      let captured = null;
-      let pageStatus = null;
-      let navigationFailed = false;
-      const usagePage = await page.context().newPage();
-      usagePage.on('response', async (response) => {
-        const usagePath = new URL(response.url()).pathname;
-        if (!/^[/]api[/]organizations[/][^/]+[/]usage$/.test(usagePath)) return;
-        if (response.status() !== 200) {
-          captured = { issue: 'Claude usage returned HTTP ' + response.status() };
-          return;
-        }
-        try {
-          captured = { usage: await response.json() };
-        } catch (error) {
-          captured = { issue: 'Claude usage response was not JSON' };
-        }
-      });
+      const context = page.context();
+      const cookies = await context.cookies('https://claude.ai');
+      const org = cookies.find(cookie => cookie.name === 'lastActiveOrg')?.value;
+      if (!org) return JSON.stringify({ issue: 'No active Claude organization' });
+      let response;
       try {
-        try {
-          const navigation = await usagePage.goto('https://claude.ai/new#settings/usage', {
-            waitUntil: 'domcontentloaded', timeout: 25000,
-          });
-          pageStatus = navigation?.status() ?? null;
-        } catch (error) {
-          navigationFailed = true;
-        }
-        for (let attempt = 0; attempt < 24 && captured === null; attempt++) {
-          await usagePage.waitForTimeout(500);
-        }
-        if (captured !== null) return JSON.stringify(captured);
-        if (pageStatus >= 400) {
-          return JSON.stringify({ issue: 'Claude page returned HTTP ' + pageStatus });
-        }
-        return JSON.stringify({
-          issue: navigationFailed ? 'Claude page did not load' : 'No Claude usage response',
-        });
-      } finally {
-        await usagePage.close();
+        response = await context.request.get(
+          `https://claude.ai/api/organizations/${encodeURIComponent(org)}/usage`,
+          { timeout: 25000 });
+      } catch (error) {
+        return JSON.stringify({ issue: 'Claude usage request failed' });
+      }
+      if (response.status() !== 200) {
+        return JSON.stringify({ issue: 'Claude usage returned HTTP ' + response.status() });
+      }
+      try {
+        return JSON.stringify({ usage: await response.json() });
+      } catch (error) {
+        return JSON.stringify({ issue: 'Claude usage response was not JSON' });
       }
     }
     """
