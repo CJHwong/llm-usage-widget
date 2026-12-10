@@ -13,6 +13,26 @@ struct ScrapeOutcome {
   let spawnedBrowserPass: Bool
 }
 
+private final class OllamaRedirectPolicy: NSObject, URLSessionTaskDelegate {
+  func urlSession(
+    _ session: URLSession,
+    task: URLSessionTask,
+    willPerformHTTPRedirection response: HTTPURLResponse,
+    newRequest request: URLRequest,
+    completionHandler: @escaping @Sendable (URLRequest?) -> Void
+  ) {
+    guard let target = request.url,
+          target.scheme == "https",
+          target.host == "ollama.com",
+          target.port == nil || target.port == 443
+    else {
+      completionHandler(nil)
+      return
+    }
+    completionHandler(request)
+  }
+}
+
 final class Scraper: @unchecked Sendable {
   private let paths: AppPaths
   private let dataFile: URL
@@ -135,10 +155,10 @@ final class Scraper: @unchecked Sendable {
     }
     log.info("Found browser profile: \(browser.profile.browserName) at \(browser.profile.profilePath)")
 
-    let ollamaCookies = browser.adapter.cookies(for: browser.profile, domains: ["ollama", "workos"])
+    let ollamaCookies = browser.adapter.cookies(for: browser.profile, domains: ["ollama.com"])
     var merged = read() ?? UsageData()
-    if let ch = cookieHeader(from: ollamaCookies),
-      let ollama = await scrapeOllama(cookies: ch)
+    if !ollamaCookies.isEmpty,
+      let ollama = await scrapeOllama(cookies: ollamaCookies)
     {
       log.info("Ollama scrape succeeded")
       merged.ollama = ollama
@@ -207,8 +227,8 @@ final class Scraper: @unchecked Sendable {
     return ScrapeOutcome(usage: read(), spawnedBrowserPass: spawnedBrowserPass)
   }
 
-  private func scrapeOllama(cookies: String) async -> OllamaData? {
-    guard let html = await httpGet("https://ollama.com/settings", cookie: cookies),
+  private func scrapeOllama(cookies: [BrowserCookie]) async -> OllamaData? {
+    guard let html = await fetchOllamaSettings(cookies: cookies),
       html.contains("data-usage-meter")
     else { return nil }
     let ns = html as NSString
@@ -425,7 +445,7 @@ final class Scraper: @unchecked Sendable {
     // Storage key), so we hand Playwright already-decrypted cookies. This works
     // uniformly for Chrome and Firefox.
     let cookies = browser.adapter.cookies(
-      for: browser.profile, domains: ["chatgpt", "openai", "claude"])
+      for: browser.profile, domains: ["chatgpt.com", "openai.com", "claude.ai"])
     // Logging out deletes the session cookie while leaving cf_clearance behind,
     // so checking it here is more reliable than scraping the page: a logged-out
     // hit just stalls on Cloudflare's "Just a moment..." wall.
@@ -463,24 +483,27 @@ final class Scraper: @unchecked Sendable {
       write(d)
       return
     }
-    guard let stateData = storageStateData(from: cookies) else {
+    guard let stateData = storageStateData(from: cookies),
+          let tmpDir = try? ScrapeScratch.makeDirectory()
+    else {
+      log.error("runBrowserPass: could not stage browser cookies")
       failBoth(&d, chat: chatNeedsScrape, claude: claudeNeedsScrape,
                reason: "Could not stage the browser session")
       write(d)
       return
     }
 
-    let tmpDir = URL(fileURLWithPath: "/tmp/pwt-\(ProcessInfo.processInfo.globallyUniqueString)")
     let stateFile = tmpDir.appendingPathComponent("state.json")
     let sessionName = "\(Self.sessionPrefix)\(ProcessInfo.processInfo.globallyUniqueString)"
     log.info("runBrowserPass: tmpDir=\(tmpDir.path) session=\(sessionName)")
-    try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
     defer {
       log.info("runBrowserPass: cleanup - closing session")
       closePlaywrightSession(sessionName)
-      try? FileManager.default.removeItem(at: tmpDir)
+      ScrapeScratch.remove(tmpDir)
     }
-    guard (try? stateData.write(to: stateFile)) != nil else {
+    do {
+      try ScrapeScratch.write(stateData, to: stateFile)
+    } catch {
       log.error("runBrowserPass: failed to write storage_state")
       failBoth(&d, chat: chatNeedsScrape, claude: claudeNeedsScrape,
                reason: "Could not stage the browser session")
@@ -508,6 +531,7 @@ final class Scraper: @unchecked Sendable {
       write(d)
       return
     }
+    ScrapeScratch.remove(stateFile)
 
     if chatNeedsScrape {
       apply(captureChatGPT(sessionName: sessionName, tmpDir: tmpDir), to: &d)
@@ -731,36 +755,38 @@ final class Scraper: @unchecked Sendable {
     return "Resets in \(hours) hour\(hours == 1 ? "" : "s")."
   }
 
-  private func httpGet(_ url: String, cookie: String) async -> String? {
-    log.info("httpGet: fetching \(url)")
-    let arguments = [
-      "-sL", "--max-time", "15", "-H", "Cookie: \(cookie)",
-      "-H",
-      "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:135.0) Gecko/20100101 Firefox/135.0",
-      url,
-    ]
-    // Hop off the cooperative pool: the wait below parks a thread for up to 25s.
-    let result = await withCheckedContinuation { continuation in
-      DispatchQueue.global(qos: .utility).async {
-        continuation.resume(
-          returning: ProcessRunner.run(
-            executable: "/usr/bin/curl", arguments: arguments, timeout: 25))
+  private func fetchOllamaSettings(cookies: [BrowserCookie]) async -> String? {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.timeoutIntervalForRequest = 15
+    configuration.timeoutIntervalForResource = 25
+    guard let cookieStore = configuration.httpCookieStorage else {
+      log.error("Ollama: could not create a private cookie store")
+      return nil
+    }
+
+    for cookie in cookies.compactMap({ $0.httpCookie() }) {
+      cookieStore.setCookie(cookie)
+    }
+    let session = URLSession(configuration: configuration, delegate: OllamaRedirectPolicy(), delegateQueue: nil)
+    defer { session.finishTasksAndInvalidate() }
+    let url = URL(string: "https://ollama.com/settings")!
+    var request = URLRequest(url: url)
+    request.setValue(
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:135.0) Gecko/20100101 Firefox/135.0",
+      forHTTPHeaderField: "User-Agent")
+    do {
+      let (body, response) = try await session.data(for: request)
+      guard let response = response as? HTTPURLResponse, (200..<300).contains(response.statusCode),
+            let text = String(data: body, encoding: .utf8)
+      else {
+        log.warning("Ollama: invalid settings response")
+        return nil
       }
-    }
-    if result.timedOut {
-      log.error("httpGet: killed curl after 25s")
+      return text
+    } catch {
+      log.warning("Ollama: settings request failed")
       return nil
     }
-    guard result.status == 0 else {
-      log.warning("httpGet: curl exit code \(result.status)")
-      return nil
-    }
-    guard let text = String(data: result.stdout, encoding: .utf8) else {
-      log.warning("httpGet: response not UTF-8")
-      return nil
-    }
-    log.info("httpGet: received \(text.count) bytes")
-    return text
   }
 
   func write(_ d: UsageData) {
@@ -799,9 +825,6 @@ final class Scraper: @unchecked Sendable {
     }
     if !FileManager.default.isExecutableFile(atPath: "/usr/bin/sqlite3") {
       issues.append("Missing required system binary: /usr/bin/sqlite3.")
-    }
-    if !FileManager.default.isExecutableFile(atPath: "/usr/bin/curl") {
-      issues.append("Missing required system binary: /usr/bin/curl.")
     }
     if chatGPTEnabled || claudeEnabled {
       if !FileManager.default.isExecutableFile(atPath: playwrightCLI) {

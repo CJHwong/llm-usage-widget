@@ -4,7 +4,7 @@ A macOS menu-bar app that scrapes Ollama, ChatGPT Codex, and Claude usage and sh
 
 The app is split in two:
 
-- **Host app** (`Ollama Gauge.app`): unsandboxed menu-bar accessory. It scrapes every 5 minutes (Playwright/curl + browser cookies), writes `usage.json` into a shared App Group container, tells the widgets to reload, and optionally draws the floating desktop panel (transparent over the wallpaper, which a widget can't be). Its menu bar has **Show Desktop Panel**, **Enable ChatGPT**, **Enable Claude** toggles and a **Browser** source picker.
+- **Host app** (`Ollama Gauge.app`): unsandboxed menu-bar accessory. It scrapes every 5 minutes with browser cookies, writes `usage.json` into a shared App Group container, tells the widgets to reload, and optionally draws the floating desktop panel (transparent over the wallpaper, which a widget can't be). Its menu bar has **Show Desktop Panel**, **Enable ChatGPT**, **Enable Claude** toggles and a **Browser** source picker.
 - **Widget extension** (`OllamaGaugeWidget.appex`): sandboxed WidgetKit extension. It reads that same App Group container and renders two widgets: **Ollama** (medium) and **Ollama + ChatGPT + Claude** (large). The host is unsandboxed and the widget is sandboxed, but both reach the group container, so there's one copy of the data and no mirroring.
 
 ChatGPT and Claude share one Playwright pass. Each has its own menu-bar switch. When a switch is off (or you're not signed in), that provider's half of the large widget shows "ChatGPT off" / "Sign in to ChatGPT", and the desktop panel shows the same quiet state.
@@ -100,14 +100,14 @@ The ChatGPT and desktop-panel toggles live in the host's `UserDefaults`, not her
 The scraper logs any of these instead of producing data:
 
 - no supported Zen/Firefox profile found
-- missing `sqlite3` or `curl`
+- missing `sqlite3`
 - ChatGPT enabled without `playwright-cli`
 - ChatGPT enabled without the Playwright Firefox bundle
 
 ## Explanation: how it works
 
-**Ollama:** reads session cookies from the browser profile and fetches `ollama.com/settings` with `curl`, then parses the usage meters out of the HTML.
+**Ollama** reads the browser's Ollama cookies and fetches `ollama.com/settings` with a private cookie store. It parses the usage meters from the response.
 
 **ChatGPT:** launches a Playwright Firefox session that reuses the browser's cookies, loads a ChatGPT settings page, and reads the `backend-api/wham/usage` response that page fetches. It reads the API's JSON, not rendered page text: OpenAI removed the Codex analytics page in Oct 2026, and the API survives UI redesigns.
 
-Both run locally in the host app. The widget extension only reads the mirrored cache; it never scrapes. The only network traffic is the requests to ollama.com and chatgpt.com that your browser would make anyway.
+Scrapes run locally in the host app. The widget extension reads the shared cache.
