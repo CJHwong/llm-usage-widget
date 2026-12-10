@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import OSLog
 
@@ -8,9 +9,7 @@ struct BrowserProfile {
   let profilePath: String
 }
 
-// One decrypted cookie, browser-agnostic. Feeds both the curl "Cookie:" header
-// (Ollama path) and the Playwright storage_state (ChatGPT path), so each browser
-// only has to know how to read its own store — not how the cookies get used.
+// One decrypted cookie for the native HTTP client and Playwright.
 struct BrowserCookie: Sendable {
   let domain: String
   let name: String
@@ -34,9 +33,15 @@ struct BrowserSelection {
   let profile: BrowserProfile
 }
 
-// Curl-ready "Cookie:" header value.
-func cookieHeader(from cookies: [BrowserCookie]) -> String? {
-  cookies.isEmpty ? nil : cookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+extension BrowserCookie {
+  func httpCookie() -> HTTPCookie? {
+    var properties: [HTTPCookiePropertyKey: Any] = [
+      .name: name, .value: value, .domain: domain, .path: path,
+    ]
+    if isSecure { properties[.secure] = "TRUE" }
+    if expires > 0 { properties[.expires] = Date(timeIntervalSince1970: expires) }
+    return HTTPCookie(properties: properties)
+  }
 }
 
 // Playwright storage_state document for `state-load`. Playwright rejects a
@@ -54,29 +59,86 @@ func storageStateData(from cookies: [BrowserCookie]) -> Data? {
   return try? JSONSerialization.data(withJSONObject: ["cookies": entries, "origins": []])
 }
 
-// SQL `OR` of substring matches against a host column, e.g. host LIKE '%ollama%'.
+// A provider query matches its domain and subdomains at label boundaries.
 func domainFilter(_ domains: [String], column: String) -> String {
   domains.map { domain in
-    let escaped = domain.replacingOccurrences(of: "'", with: "''")
-    return "\(column) LIKE '%\(escaped)%'"
+    let escaped = domain.lowercased().replacingOccurrences(of: "'", with: "''")
+    let host = "LOWER(LTRIM(\(column), '.'))"
+    return "(\(host) = '\(escaped)' OR \(host) LIKE '%.\(escaped)')"
   }.joined(separator: " OR ")
 }
 
-// Reads a (possibly locked) browser cookie DB by copying it to /tmp first, then
+enum ScrapeScratch {
+  private static let prefix = "com.llmwidget-scratch-"
+
+  static func makeDirectory() throws -> URL {
+    let template = FileManager.default.temporaryDirectory.appendingPathComponent(prefix + "XXXXXX")
+    var name = template.path.utf8CString
+    return try name.withUnsafeMutableBufferPointer { bytes in
+      guard let path = bytes.baseAddress, mkdtemp(path) != nil else {
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+      }
+      return URL(fileURLWithFileSystemRepresentation: path, isDirectory: true, relativeTo: nil)
+    }
+  }
+
+  static func write(_ data: Data, to url: URL) throws {
+    let descriptor = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+    guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+    try file.write(contentsOf: data)
+    try file.close()
+  }
+
+  static func remove(_ url: URL) {
+    do {
+      try FileManager.default.removeItem(at: url)
+    } catch {
+      log.error("Could not remove browser scratch data: \(error.localizedDescription)")
+    }
+  }
+
+  // The app's instance lock protects this cleanup from an active scrape.
+  static func reap() {
+    let files = FileManager.default
+    do {
+      let entries = try files.contentsOfDirectory(at: files.temporaryDirectory, includingPropertiesForKeys: nil)
+      for entry in entries where entry.lastPathComponent.hasPrefix(prefix) {
+        let properties = try? files.attributesOfItem(atPath: entry.path)
+        guard properties?[.type] as? FileAttributeType == .typeDirectory,
+              (properties?[.ownerAccountID] as? NSNumber)?.uint32Value == geteuid()
+        else { continue }
+        remove(entry)
+      }
+    } catch {
+      log.warning("Could not check for stale browser scratch data: \(error.localizedDescription)")
+    }
+  }
+}
+
+// Reads a (possibly locked) browser cookie DB by copying it to private storage, then
 // runs the query with ASCII unit/record separators so cookie values containing
 // '|' or newlines don't corrupt the row split.
 enum SQLiteReader {
   static func rows(dbPath: String, query: String) -> [[String]]? {
-    let tmp = "/tmp/occ-\(ProcessInfo.processInfo.globallyUniqueString).sqlite"
-    guard (try? FileManager.default.copyItem(atPath: dbPath, toPath: tmp)) != nil else {
-      log.error("SQLiteReader: failed to copy \(dbPath)")
+    guard let directory = try? ScrapeScratch.makeDirectory() else {
+      log.error("SQLiteReader: could not create a private directory")
       return nil
     }
-    defer { try? FileManager.default.removeItem(atPath: tmp) }
+    defer { ScrapeScratch.remove(directory) }
+    let tmp = directory.appendingPathComponent("cookies.sqlite")
+    do {
+      let source = URL(fileURLWithPath: dbPath).resolvingSymlinksInPath()
+      try FileManager.default.copyItem(at: source, to: tmp)
+      try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmp.path)
+    } catch {
+      log.error("SQLiteReader: could not stage a private cookie database")
+      return nil
+    }
 
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
-    proc.arguments = ["-separator", "\u{1f}", "-newline", "\u{1e}", tmp, query]
+    proc.arguments = ["-separator", "\u{1f}", "-newline", "\u{1e}", tmp.path, query]
     let out = Pipe()
     proc.standardOutput = out
     proc.standardError = Pipe()
@@ -160,16 +222,16 @@ struct FirefoxFamilyBrowserAdapter: BrowserAdapter {
   func cookies(for profile: BrowserProfile, domains: [String]) -> [BrowserCookie] {
     log.info("cookies: reading \(profile.browserName) cookies, domains=\(domains)")
     let src = (profile.profilePath as NSString).appendingPathComponent("cookies.sqlite")
+    // Firefox changed expiry from seconds to milliseconds in schema 16.
+    let expiry = "CASE WHEN (SELECT user_version FROM pragma_user_version) >= 16 THEN expiry / 1000.0 ELSE expiry END"
     let query =
-      "SELECT host, name, value, path, expiry, isSecure, isHttpOnly, sameSite "
+      "SELECT host, name, value, path, \(expiry), isSecure, isHttpOnly, sameSite "
       + "FROM moz_cookies WHERE \(domainFilter(domains, column: "host"))"
     guard let rows = SQLiteReader.rows(dbPath: src, query: query) else { return [] }
 
     let parsed = rows.compactMap { columns -> BrowserCookie? in
       guard columns.count >= 8 else { return nil }
-      // moz_cookies.expiry is milliseconds here; Playwright's storage_state
-      // wants unix seconds, so divide before handing it over.
-      let expiry = (Double(columns[4]) ?? 0) / 1000
+      let expiry = Double(columns[4]) ?? 0
       return BrowserCookie(
         domain: columns[0], name: columns[1], value: columns[2],
         path: columns[3].isEmpty ? "/" : columns[3],

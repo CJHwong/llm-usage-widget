@@ -29,7 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   private var panelWindow: NSWindow?
   private var lockFileDescriptor: Int32 = -1
   private var timer: Timer?
-  // A cycle can outlive its 300s tick (a slow browser pass, a slow curl). Skip
+  // A cycle can outlive its 300s tick if a scrape runs slowly. Skip
   // the tick instead of stacking another Task; the old code stacked them until
   // every cooperative thread was blocked.
   private var loadInFlight = false
@@ -48,7 +48,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     log.info("App did finish launching")
     // Reap orphaned Playwright sessions left by a previous crash/quit. Safe here
     // because we hold the single-instance lock, so no sibling scrape is live.
-    DispatchQueue.global().async { [scraper] in scraper.reapStaleSessions() }
+    if lockFileDescriptor >= 0 {
+      ScrapeScratch.reap()
+      DispatchQueue.global().async { [scraper] in scraper.reapStaleSessions() }
+    }
 
     buildMenu()
     NotificationCenter.default.addObserver(
