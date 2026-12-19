@@ -1,5 +1,8 @@
 # Ollama Gauge
 
+> [!NOTE]
+> **This project is archived.** The plan usage widgets moved to [Remote Come Troll](https://github.com/CJHwong/remote-come-troll). It reads Claude, Codex and Ollama usage through each tool's own interface, with no browser cookies, and adds bar and dashboard widgets. This repository is read-only.
+
 A macOS menu-bar app that scrapes Ollama, ChatGPT Codex, and Claude usage and shows it in two places: real Notification Center widgets and a floating desktop panel. It reuses your browser's existing login session, so there's nothing extra to authenticate.
 
 The app is split in two:
